@@ -25,7 +25,7 @@
 
 首次启动会弹出配置向导，按提示填 4 项：
 
-- **房间号 roomId** — 怎么拿见 [抓包指南](抓包指南.md)
+- **房间号 roomId 和缴费页面 cid** — 怎么拿见 [抓包指南](抓包指南.md)
 - **收件邮箱** — 接收预警和报告的邮箱
 - **发件邮箱服务商** — 下拉选 QQ / 163 / Gmail / Outlook，主机和端口自动填好
 - **发件账号 + SMTP 授权码** — ⚠️ 授权码**不是邮箱登录密码**
@@ -120,6 +120,7 @@
 
 | 变量 | 含义 |
 |---|---|
+| `XJTU_CID` | 本人缴费页面下发的 cid，按敏感信息保管 |
 | `XJTU_ROOM_ID` | 宿舍房间号，必须是正整数 |
 | `XJTU_RECIPIENT` | 收件邮箱 |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_TLS` | 发件 SMTP 服务器 / 端口（SSL 一般 465，STARTTLS 587）/ 加密方式（`ssl`\|`starttls`\|`none`） |
@@ -257,7 +258,7 @@ PyInstaller 打包的 exe 常被误报，自打包 exe 的特征所致。可加�
 
 ```mermaid
 flowchart LR
-    A["学校 cems 接口<br/>GET electricity?roomId=xxx"] -->|校园网 HTTPS| B["dorm_elec_auto.py<br/>单进程，每 6h 一轮"]
+    A["学校 cems 接口<br/>GET electricity?roomId=xxx&amp;cid=xxx"] -->|校园网 HTTPS| B["dorm_elec_auto.py<br/>单进程，每 6h 一轮"]
     B --> C[("dorm_balance.json<br/>本地存档")]
     B --> D{判定}
     D -->|余额 ≤ 阈值| E[邮件: 低余额预警]
@@ -276,9 +277,9 @@ flowchart LR
 <details>
 <summary><b>接口与鉴权</b></summary>
 
-cems 的移动端接口在校园网内**仅凭 `roomId` 就能取到余额**，不需要登录凭证、不需要 JWT 或 Cookie。所以本项目没有、也不需要任何账号密码。
+学校在登录后的缴费页面提供 cid。使用本人选中房间的 roomId 和同一请求中的 cid，程序每次查询都会复用这两个值，无需保存学号或校园密码。旧版用户请补填 XJTU_CID，重启程序。
 
-这也意味着：**只要在校园网内拿到别人的 roomId，就能查到他的余额**。请不要把房间号公开。
+cid 的有效期尚未确认。若收到 500002，请先在移动交大中确认余额可以正常显示，再核对房间并按[抓包指南](抓包指南.md)更新 cid。不要分享请求链接、抓包文件或 .env。
 
 </details>
 
@@ -297,7 +298,7 @@ dorm-electricity-monitor/
 ├── run_dorm.bat / .vbs   # 调试运行 / 静默启动（源码模式）
 ├── stop_dorm.bat         # 停止并清锁
 ├── .env.example          # 配置模板
-├── 抓包指南.md           # 抓取 roomId 图文教程
+├── 抓包指南.md           # 抓取 roomId 和 cid 图文教程
 ├── assets/               # README 配图
 └── .env / dorm_balance.json / dorm_monitor.log / deploy/ / build/ / dist/   # 运行时生成，已 gitignore
 ```
@@ -321,7 +322,7 @@ python build_exe.py --onefile    # 单文件：首启稍慢
 
 ## 六、安全与隐私
 
-- 本项目**不含任何登录凭证**。但 `.env`（含 SMTP 授权码、房间号、邮箱）和 `dorm_balance.json`（含完整用电历史）**属于你的隐私**，已在 `.gitignore` 中排除，**请不要提交或分享**。
+- 本项目**不含任何登录凭证**。但 `.env`（含 cid、SMTP 授权码、房间号、邮箱）和 `dorm_balance.json`（含完整用电历史）**属于你的隐私**，已在 `.gitignore` 中排除，**请不要提交或分享**。
 - 所有数据只存在你本机，除你配置的邮件收件人外不上传任何第三方。
 - README 配图使用合成数据，不含任何真实用电记录。
 - 遵守学校网络使用规范，默认 6 小时一次请求已足够温和，**不要调得过低**。

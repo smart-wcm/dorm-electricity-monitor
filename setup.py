@@ -8,7 +8,7 @@
 说明：
 - setup.py 重跑时会以现有 .env 的值为默认，直接回车即保留，
   不必重新填写所有信息。
-- 该接口在校园网内仅凭 roomId 即可取数，无需任何登录凭证（JWT）。
+- 查询需要本人的 roomId 和 cid。
 - 生成的 .env 与脚本同目录。
 - 更推荐用图形向导：python config_wizard.py（带 SMTP 测试连接）。
 """
@@ -42,7 +42,7 @@ def load_existing():
 
 
 # setup.py 管理的标准键（写入时按固定顺序排列在文件顶部）
-MANAGED_KEYS = ("XJTU_ROOM_ID", "XJTU_RECIPIENT",
+MANAGED_KEYS = ("XJTU_ROOM_ID", "XJTU_CID", "XJTU_RECIPIENT",
                 "SMTP_HOST", "SMTP_PORT", "SMTP_TLS", "SMTP_USER", "SMTP_PASS", "SMTP_FROM")
 
 
@@ -64,6 +64,11 @@ def main():
 
     room = ask("1) 宿舍房间号 roomId（ProxyPin 抓包请求 URL 里的 roomId 参数）",
                old.get("XJTU_ROOM_ID", ""))
+
+    from getpass import getpass
+    cid = getpass("缴费页面 cid（隐藏输入，回车保留现有值）：").strip() or old.get("XJTU_CID", "")
+    if not cid:
+        sys.exit("请填写本人缴费页面的 cid。")
 
     recipient = ask("2) 收件邮箱（接收预警/周报/月报）", old.get("XJTU_RECIPIENT", ""))
     if not recipient:
@@ -121,6 +126,7 @@ def main():
 
     managed = {
         "XJTU_ROOM_ID": room,
+        "XJTU_CID": cid,
         "XJTU_RECIPIENT": recipient,
         "SMTP_HOST": host,
         "SMTP_PORT": str(port),
@@ -138,6 +144,7 @@ def main():
     content = (
         "# 本地配置，已被 .gitignore 排除，严禁提交\n"
         f"XJTU_ROOM_ID={room}\n"
+        f"XJTU_CID={cid}\n"
         f"XJTU_RECIPIENT={recipient}\n"
         f"SMTP_HOST={host}\n"
         f"SMTP_PORT={port}\n"

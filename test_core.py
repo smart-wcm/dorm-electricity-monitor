@@ -10,6 +10,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import dorm_elec_auto as m
 
@@ -48,12 +49,46 @@ class TestLoadDotenv(unittest.TestCase):
         d = m._load_dotenv("/nonexistent/path/.env")
         self.assertEqual(d, {})
 
-    @staticmethod
-    def _make_env(content):
+    def _make_env(self, content):
         fd, path = tempfile.mkstemp(suffix=".env")
+        self.addCleanup(os.remove, path)
         os.write(fd, content.encode("utf-8"))
         os.close(fd)
         return path
+
+
+@patch.object(m, "ROOM_ID", "123")
+@patch.object(m, "CID", "private-test-value")
+@patch.object(m.requests, "get")
+class TestBalanceQuery(unittest.TestCase):
+    def test_reuses_config(self, get):
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {"code": 0, "data": "12.34"}
+        for _ in range(2):
+            self.assertEqual(m.fetch_balance(), 12.34)
+        self.assertEqual(get.call_count, 2)
+        for call in get.call_args_list:
+            self.assertEqual(call.kwargs["params"], {"roomId": "123", "cid": m.CID})
+            self.assertFalse(call.kwargs["allow_redirects"])
+            self.assertNotIn(m.CID, call.args[0])
+
+    def test_missing_cid(self, get):
+        with patch.object(m, "CID", ""), self.assertRaisesRegex(m.AuthExpired, "XJTU_CID"):
+            m.fetch_balance()
+        get.assert_not_called()
+
+    def test_rejected(self, get):
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {"code": 500002, "data": None}
+        with self.assertRaisesRegex(m.AuthExpired, "500002.*XJTU_CID"):
+            m.fetch_balance()
+        get.assert_called_once()
+
+    def test_network_error_hides_cid(self, get):
+        get.side_effect = m.requests.ConnectionError("url?cid=" + m.CID)
+        with self.assertLogs(m.log, "WARNING") as logs, self.assertRaises(RuntimeError) as err:
+            m.fetch_balance(retries=1)
+        self.assertNotIn(m.CID, str(err.exception) + str(logs.output))
 
 
 class TestCompute(unittest.TestCase):
