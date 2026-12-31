@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>交大宿舍电费</title><link rel="stylesheet" href="panel.css"></head>
+<body><main><header><strong>交大宿舍电费</strong><span id="flag">每 6 小时</span></header>
+<section><small>最近一次余额 · 元</small><div id="amount">—</div><small id="last">等待首次查询</small></section>
+<p id="status" role="status"></p>
+<form><label>本人房间 roomId<input name="room" pattern="[1-9][0-9]{0,11}" inputmode="numeric" required></label>
+<label>低余额提醒（元）<input name="threshold" type="number" min="0" step="0.01" value="10" required></label>
+<button id="query">登录学校并开始查询</button></form>
+<p id="next"></p><div class="buttons"><button id="test" hidden>35 秒后自动复测</button><button id="pause" hidden>暂停定时</button></div>
+<div id="history"></div>
+<footer>仅在学校官网登录。登录成功后保留此浏览器的登录状态即可，插件不保存学号、密码或 cid。浏览器关闭时错过的查询将在下次打开时补跑一次。</footer>
+</main><script src="panel.js"></script></body></html>

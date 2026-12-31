@@ -23,9 +23,10 @@ _REFRESH_SECONDS = 2
 
 
 class TrayController:
-    def __init__(self, get_status, request_run, request_stop, local_url, log_file):
+    def __init__(self, get_status, request_run, request_stop, local_url, log_file, request_login=None):
         self.get_status = get_status
         self.request_run = request_run
+        self.request_login = request_login
         self.request_stop = request_stop
         self.local_url = local_url
         self.log_file = log_file
@@ -86,7 +87,7 @@ class TrayController:
         state = status.get("state", "starting")
         balance = status.get("balance")
         if state == "error":
-            return f"{APP_TITLE}：运行异常"
+            return f"{APP_TITLE}：{self._status_line()}"
         if balance is None:
             return f"{APP_TITLE}：等待抓取"
         return f"{APP_TITLE}：¥{balance:.2f}"
@@ -97,6 +98,7 @@ class TrayController:
             MenuItem(lambda item: self._details_line(), None, enabled=False),
             pystray.Menu.SEPARATOR,
             MenuItem("立即抓取", self._request_run),
+            MenuItem("登录学校账号", self._request_login, enabled=self.request_login is not None),
             MenuItem("打开网页报告", self._open_report),
             MenuItem(
                 lambda item: self._autostart_label(),
@@ -142,6 +144,13 @@ class TrayController:
             return
         self.request_run()
         self._notify("已请求立即抓取。")
+
+    def _request_login(self, icon, item):
+        if self.get_status().get("state") == "running":
+            self._notify("当前正在查询，请稍后再登录。")
+            return
+        self.request_login()
+        self._notify("请在内嵌学校登录窗口完成学校认证。查询完成后窗口自动隐藏。")
 
     def _open_report(self, icon, item):
         try:
@@ -222,6 +231,6 @@ class TrayController:
             self._refresh_thread.join(timeout=2)
 
 
-def run(get_status, request_run, request_stop, local_url, log_file):
+def run(get_status, request_run, request_stop, local_url, log_file, request_login=None):
     """在当前线程运行托盘消息循环。"""
-    TrayController(get_status, request_run, request_stop, local_url, log_file).run()
+    TrayController(get_status, request_run, request_stop, local_url, log_file, request_login).run()

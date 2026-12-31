@@ -59,3 +59,6 @@ _verify.py
 .DS_Store
 Thumbs.db
 /宿舍电费监控.exe
+/.edge-private/
+/LocalLow/
+/.school-webview/

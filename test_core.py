@@ -10,7 +10,7 @@ import os
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import dorm_elec_auto as m
 
@@ -84,11 +84,100 @@ class TestBalanceQuery(unittest.TestCase):
             m.fetch_balance()
         get.assert_called_once()
 
+    @patch.object(m, "WEB_LOGIN", False)
+    def test_rejection_notice(self, get):
+        get.return_value.status_code = 200
+        for last, code in [(None, 500002), (1700000000, "500002")]:
+            get.return_value.json.return_value = {"code": code, "msg": m.CID}
+            with self.subTest(last=last), patch.object(m, "load_history", return_value={
+                "history": [], "last_success": last
+            }), patch.object(m, "push_email_text") as mail, patch.object(
+                m, "_update_status"
+            ) as status, patch.object(m, "save_history") as save, self.assertLogs(m.log) as logs:
+                self.assertFalse(m._run_once())
+                save.assert_not_called()
+                mail.assert_called_once()
+                subject, body = mail.call_args.args
+                self.assertIn("500002", subject)
+                self.assertIn(m._fmt_ts(last) if last else "暂无成功记录", body)
+                self.assertIn("程序同目录的 .env", body)
+                error = status.call_args.kwargs["last_error"]
+                self.assertIn("XJTU_CID", error[:35])
+                self.assertNotIn(m.CID, subject + body + error + str(logs.output))
+
     def test_network_error_hides_cid(self, get):
         get.side_effect = m.requests.ConnectionError("url?cid=" + m.CID)
         with self.assertLogs(m.log, "WARNING") as logs, self.assertRaises(RuntimeError) as err:
             m.fetch_balance(retries=1)
         self.assertNotIn(m.CID, str(err.exception) + str(logs.output))
+
+
+@patch.object(m, "ROOM_ID", "123")
+class TestSchoolWeb(unittest.TestCase):
+    def active_session(self, replies):
+        session = m.school_web.SchoolSession()
+        session.room = "123"
+        session.process = Mock()
+        session.process.poll.return_value = None
+        session.process.stdout.readline.side_effect = replies
+        return session
+
+    def test_fresh_page_each_time(self):
+        session = self.active_session(["ok 10", "ok 9"])
+        with patch.object(m.school_web, "session", session), patch.object(
+            m, "WEB_LOGIN", True
+        ), patch.object(m, "fetch_balance") as direct:
+            self.assertEqual(m.query_balance(), 10)
+            self.assertEqual(m.query_balance(), 9)
+            direct.assert_not_called()
+            self.assertEqual(session.process.stdin.write.call_count, 2)
+            session.process.stdin.write.assert_called_with("query\n")
+
+    def test_invalid_web_response(self):
+        for reply in ("ok nan", "ok inf", "ok null", "error", "network"):
+            session = self.active_session([reply])
+            with self.subTest(reply=reply), self.assertRaises(m.school_web.WebQueryError):
+                session.query("123")
+
+    def test_lost_webview_login(self):
+        session = self.active_session(["expired"])
+        with self.assertRaises(m.school_web.LoginRequired):
+            session.query("123")
+
+    def test_login_only_on_request(self):
+        session = self.active_session(["ok 0"])
+        self.assertEqual(session.query("123", interactive=True), 0)
+        session.process.stdin.write.assert_called_once_with("login\n")
+        with self.assertRaises(m.school_web.LoginRequired):
+            session.query("124")
+
+    def test_expired_login_does_not_write_history(self):
+        with patch.object(m, "WEB_LOGIN", True), patch.object(
+            m.school_web, "session", m.school_web.SchoolSession()
+        ), patch.object(m, "load_history", return_value={"history": []}), patch.object(
+            m, "save_history"
+        ) as save, patch.object(m, "push_email_text") as mail, self.assertLogs(m.log):
+            self.assertFalse(m._run_once())
+            save.assert_not_called()
+            self.assertIn("登录学校账号", mail.call_args.args[1])
+
+    def test_no_browser_error_details_in_alerts(self):
+        session = m.school_web.SchoolSession()
+        with patch.object(session, "_open", side_effect=RuntimeError("sensitive-url")), self.assertRaises(
+            m.school_web.WebQueryError
+        ) as exc:
+            session.query("123", interactive=True)
+        self.assertNotIn("sensitive-url", str(exc.exception))
+
+    def test_tray_sign_in_switches_to_browser(self):
+        with patch.object(m, "WEB_LOGIN", False), patch.object(
+            m.school_web.session, "query", return_value=12.34
+        ) as query:
+            m._login_requested.set()
+            self.assertEqual(m.query_balance(), 12.34)
+            self.assertTrue(m.WEB_LOGIN)
+            query.assert_called_once_with(m.ROOM_ID, interactive=True)
+            self.assertFalse(m._login_requested.is_set())
 
 
 class TestCompute(unittest.TestCase):

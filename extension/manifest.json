@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "交大宿舍电费",
+  "version": "1.0.0",
+  "description": "使用学校缴费页面，每六小时查询本人宿舍电费。仅在本机保留余额记录。",
+  "minimum_chrome_version": "120",
+  "permissions": ["storage", "alarms", "scripting"],
+  "host_permissions": ["https://ssn.xjtu.edu.cn/*"],
+  "background": {"service_worker":"worker.js"},
+  "action": {"default_popup": "panel.html", "default_title":"宿舍电费"},
+  "options_page":"panel.html",
+  "content_scripts": [{
+    "matches":["https://ssn.xjtu.edu.cn/cems/index/mobile/pay*"],
+    "js":["ready.js"],"run_at":"document_idle"
+  }]
+}

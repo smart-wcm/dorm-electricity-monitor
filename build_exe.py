@@ -7,7 +7,7 @@
     python build_exe.py --onefile  # 单文件 exe（首启稍慢，体积更大）
 
 前置：
-    pip install pyinstaller requests matplotlib numpy pystray
+    pip install -r requirements.txt
 
 产物：
     dist/宿舍电费监控/宿舍电费监控.exe   （onedir，目录内含依赖）
@@ -21,7 +21,7 @@
 """
 import os
 import sys
-import shutil
+import build_webview
 import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,25 +40,14 @@ def ensure_pyinstaller():
         return False
 
 
-def clean():
-    """清理上一次的构建产物，避免残留干扰。"""
-    for d in ("build", "dist"):
-        p = os.path.join(HERE, d)
-        if os.path.isdir(p):
-            print(f"清理 {p} ...")
-            shutil.rmtree(p, ignore_errors=True)
-    spec = os.path.join(HERE, APP_NAME + ".spec")
-    if os.path.exists(spec):
-        os.remove(spec)
-
-
 def build(onefile=False):
     if not ensure_pyinstaller():
         sys.exit(1)
-    clean()
+    helper = build_webview.build()
 
     exclude = [
         "torch", "torchvision", "tensorflow", "tensorboard",
+        "PySide6", "PyQt6", "PySide2", "PyQt5",  # 图表只用 Agg，托盘和向导使用 Tk
         "scipy", "pandas", "notebook", "jupyter",
         "sympy", "numba", "llvmlite", "botocore",
         "dns", "rich", "anyio", "pydantic",
@@ -67,7 +56,7 @@ def build(onefile=False):
     ]
     cmd = [
         sys.executable, "-m", "PyInstaller",
-        "--noconfirm",
+        "--add-data", str(helper) + os.pathsep + "school-window",
         "--clean",
         "--windowed",                 # 无控制台窗口（GUI 程序）
         "--name", APP_NAME,
