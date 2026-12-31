@@ -58,3 +58,4 @@ _verify.py
 # ===== 系统 =====
 .DS_Store
 Thumbs.db
+/宿舍电费监控.exe

@@ -4,7 +4,7 @@
 
 用途：双击 exe 首次启动时，若检测到 .env 不存在或关键字段缺失，
 dorm_elec_auto.py 会调用 run_first_setup() 弹出本向导，引导用户填写
-房间号、收件邮箱、SMTP 发件信息；填写完成后保存为 .env。
+房间号、缴费页面 cid、收件邮箱、SMTP 发件信息；填写完成后保存为 .env。
 
 向导分两个页签：「基础配置」（必填）与「高级参数」（可选，
 不填则用程序内置默认值）。
@@ -107,6 +107,7 @@ def _save(app_dir, vals):
     old = _load_existing(app_dir)
     managed = {
         "XJTU_ROOM_ID": vals["room"],
+        "XJTU_CID": vals["cid"],
         "XJTU_RECIPIENT": vals["to"],
         "SMTP_HOST": vals["host"],
         "SMTP_PORT": vals["port"],
@@ -154,6 +155,7 @@ def run_first_setup(app_dir=None):
     old = _load_existing(app_dir)
 
     # ---- 表单变量 ----
+    v_cid = tk.StringVar(value=old.get("XJTU_CID", ""))
     v_room = tk.StringVar(value=old.get("XJTU_ROOM_ID", ""))
     v_to = tk.StringVar(value=old.get("XJTU_RECIPIENT", ""))
     v_provider = tk.StringVar(value="QQ 邮箱")
@@ -184,22 +186,25 @@ def run_first_setup(app_dir=None):
     row(0, "宿舍房间号 roomId：")
     ttk.Entry(basic, textvariable=v_room, width=40).grid(row=0, column=1, **pad)
 
-    row(1, "收件邮箱：")
-    ttk.Entry(basic, textvariable=v_to, width=40).grid(row=1, column=1, **pad)
-    ttk.Label(basic, foreground="gray",
-              text="接收电费预警/周报/月报的邮箱").grid(row=2, column=1, sticky="w", padx=8)
+    row(1, "缴费页面 cid：")
+    ttk.Entry(basic, textvariable=v_cid, width=40, show="*").grid(row=1, column=1, **pad)
 
-    ttk.Separator(basic, orient="horizontal").grid(row=3, column=0,
+    row(2, "收件邮箱：")
+    ttk.Entry(basic, textvariable=v_to, width=40).grid(row=2, column=1, **pad)
+    ttk.Label(basic, foreground="gray",
+              text="接收电费预警/周报/月报的邮箱").grid(row=3, column=1, sticky="w", padx=8)
+
+    ttk.Separator(basic, orient="horizontal").grid(row=4, column=0,
               columnspan=2, sticky="ew", padx=8, pady=8)
     ttk.Label(basic, text="邮件发送设置（SMTP）",
-              font=("Microsoft YaHei", 10, "bold")).grid(row=4, column=0,
+              font=("Microsoft YaHei", 10, "bold")).grid(row=5, column=0,
               columnspan=2, pady=(0, 4))
 
-    row(5, "发件邮箱服务商：")
+    row(6, "发件邮箱服务商：")
     provider_box = ttk.Combobox(basic, textvariable=v_provider,
                                 values=list(SMTP_PRESETS.keys()),
                                 state="readonly", width=36)
-    provider_box.grid(row=5, column=1, **pad)
+    provider_box.grid(row=6, column=1, **pad)
 
     def on_provider_change(event=None):
         host, port, tls = SMTP_PRESETS.get(v_provider.get(), ("", 465, "ssl"))
@@ -209,21 +214,21 @@ def run_first_setup(app_dir=None):
         v_tls.set(tls)
     provider_box.bind("<<ComboboxSelected>>", on_provider_change)
 
-    row(6, "SMTP 服务器：")
-    ttk.Entry(basic, textvariable=v_host, width=40).grid(row=6, column=1, **pad)
-    row(7, "SMTP 端口：")
-    ttk.Entry(basic, textvariable=v_port, width=40).grid(row=7, column=1, **pad)
-    row(8, "加密方式：")
+    row(7, "SMTP 服务器：")
+    ttk.Entry(basic, textvariable=v_host, width=40).grid(row=7, column=1, **pad)
+    row(8, "SMTP 端口：")
+    ttk.Entry(basic, textvariable=v_port, width=40).grid(row=8, column=1, **pad)
+    row(9, "加密方式：")
     ttk.Combobox(basic, textvariable=v_tls, values=["ssl", "starttls", "none"],
-                 state="readonly", width=36).grid(row=8, column=1, **pad)
-    row(9, "发件邮箱账号：")
-    ttk.Entry(basic, textvariable=v_user, width=40).grid(row=9, column=1, **pad)
-    row(10, "SMTP 授权码：")
-    ttk.Entry(basic, textvariable=v_pwd, width=40, show="*").grid(row=10, column=1, **pad)
+                 state="readonly", width=36).grid(row=9, column=1, **pad)
+    row(10, "发件邮箱账号：")
+    ttk.Entry(basic, textvariable=v_user, width=40).grid(row=10, column=1, **pad)
+    row(11, "SMTP 授权码：")
+    ttk.Entry(basic, textvariable=v_pwd, width=40, show="*").grid(row=11, column=1, **pad)
     ttk.Label(basic, foreground="gray", justify="left",
               text="授权码 ≠ 登录密码！需到邮箱网页「设置→SMTP/POP3 服务」开启并获取。\n"
                    "例如 QQ 邮箱：设置 → 账户 → 开启 SMTP 服务 → 生成授权码。"
-              ).grid(row=11, column=0, columnspan=2, sticky="w", padx=12)
+              ).grid(row=12, column=0, columnspan=2, sticky="w", padx=12)
 
     # ===== 高级参数页（可选）=====
     ttk.Label(adv, foreground="gray",
@@ -257,6 +262,7 @@ def run_first_setup(app_dir=None):
                 opts[key] = raw
         return {
             "room": v_room.get().strip(),
+            "cid": v_cid.get().strip(),
             "to": v_to.get().strip(),
             "host": v_host.get().strip(),
             "port": v_port.get().strip(),
@@ -287,6 +293,9 @@ def run_first_setup(app_dir=None):
 
     def do_save():
         vals = collect()
+        if not vals["cid"]:
+            messagebox.showwarning("信息不全", "请填写本人缴费页面的 cid。")
+            return
         if not vals["room"]:
             messagebox.showwarning("信息不全", "请填写宿舍房间号 roomId。")
             return

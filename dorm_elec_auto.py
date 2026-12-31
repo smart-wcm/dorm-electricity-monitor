@@ -14,8 +14,8 @@
 通知渠道：Python 内置 smtplib 直连邮箱 SMTP 服务器发信（无需 Node.js / agently-cli），
           配置发件邮箱地址 + SMTP 授权码即可；可打包为 exe 双击即用。
 
-接口（校园网内可直接访问，无需登录凭证）：
-  GET https://ssn.xjtu.edu.cn/cems/mobile/meterAccount/electricity?roomId=<你的房间号>
+接口（校园网内，使用本人缴费页面的 cid）：
+  GET https://ssn.xjtu.edu.cn/cems/mobile/meterAccount/electricity?roomId=<你的房间号>&cid=<本人cid>
   响应: {"code":0,"data":36.58,"msg":"操作成功"}   # data 即余额(元)
 
 部署重要说明：
@@ -103,10 +103,9 @@ def _env_num(key, default, cast):
 
 
 ROOM_ID = _LOCAL_ENV.get("XJTU_ROOM_ID") or os.environ.get("XJTU_ROOM_ID") or ""
-API_URL = f"https://ssn.xjtu.edu.cn/cems/mobile/meterAccount/electricity?roomId={ROOM_ID}"
+CID = _LOCAL_ENV.get("XJTU_CID") or os.environ.get("XJTU_CID") or ""
+API_URL = "https://ssn.xjtu.edu.cn/cems/mobile/meterAccount/electricity"
 
-# 鉴权说明：该 cems 接口在校园网环境下仅凭 roomId 即可返回余额，无需任何登录凭证（JWT）。
-# 只要本机处于西安交大校园网（或能访问 ssn.xjtu.edu.cn 的内网）即可，无需抓包获取 Cookie。
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Mobile",
     "Accept": "application/json, text/plain, */*",
@@ -308,6 +307,8 @@ def fetch_balance(retries=3, backoff=2.0):
     接口拒绝（401/403）立即抛 AuthExpired（重试无意义）；
     网络/HTTP/JSON 等瞬时错误最多重试 retries 次（退避 2/4/8...秒）。
     """
+    if not CID:
+        raise AuthExpired("请配置本人缴费页面的 XJTU_CID")
     last_err = None
     for attempt in range(1, retries + 1):
         try:
@@ -315,32 +316,35 @@ def fetch_balance(retries=3, backoff=2.0):
             # 注意 requests 中 proxies={} 并不等于禁用代理——空 dict 不会为
             # http/https 指定值，requests 仍会回退到 Windows 系统代理/环境变量，
             # 于是被 ProxyPin 等抓包/代理软件设置的本地代理拦住（WinError 10061）。
-            r = requests.get(API_URL, headers=HEADERS, timeout=15,
+            r = requests.get(API_URL, params={"roomId": ROOM_ID, "cid": CID},
+                             headers=HEADERS, timeout=15, allow_redirects=False,
                              proxies={"http": None, "https": None})
         except requests.RequestException as e:
-            last_err = RuntimeError(f"网络请求异常: {e}")
-            log.warning("抓取第%d/%d 次失败(网络): %s", attempt, retries, e)
+            last_err = RuntimeError(f"网络请求异常: {type(e).__name__}")
+            log.warning("抓取第%d/%d 次失败(网络): %s", attempt, retries, last_err)
         else:
-            if r.status_code in (401, 403):
+            if r.status_code in (401, 403) or 300 <= r.status_code < 400:
                 raise AuthExpired(f"HTTP {r.status_code}")
             try:
                 r.raise_for_status()
-            except requests.HTTPError as e:
-                last_err = e
+            except requests.HTTPError:
+                last_err = RuntimeError(f"HTTP {r.status_code}")
                 log.warning("抓取第%d/%d 次失败(HTTP %d)", attempt, retries, r.status_code)
             else:
                 try:
                     data = r.json()
                 except ValueError:
-                    last_err = ValueError(f"接口返回非 JSON: {r.text[:200]}")
+                    last_err = ValueError("接口返回非 JSON")
                     log.warning("抓取第%d/%d 次失败(非 JSON)", attempt, retries)
                 else:
                     code = data.get("code")
                     if code != 0:
                         # 接口拒绝访问（未登录/无权限/参数错误等）判定为访问被拒
+                        if str(code) == "500002":
+                            raise AuthExpired("500002，请核对本人 roomId 和 XJTU_CID，必要时更新 cid 并重启")
                         if code in (401, 403, -1):
-                            raise AuthExpired(f"接口拒绝访问(code={code}, msg={data.get('msg')})")
-                        last_err = ValueError(f"接口返回异常: {data}")
+                            raise AuthExpired(f"接口拒绝访问(code={code})")
+                        last_err = ValueError(f"接口返回异常: code={code}")
                         log.warning("抓取第%d/%d 次失败(code=%s)", attempt, retries, code)
                     else:
                         return float(data["data"])
@@ -903,7 +907,7 @@ def push_email_img(subject, html, chart_bytes):
 # ===================== 10. 主流程 =====================
 def _config_complete():
     """判断 .env 中关键字段是否齐全（用于决定是否弹首次配置向导）。"""
-    return bool(ROOM_ID and RECIPIENT and SMTP_HOST and SMTP_USER and SMTP_PASS)
+    return bool(ROOM_ID and CID and RECIPIENT and SMTP_HOST and SMTP_USER and SMTP_PASS)
 
 
 def _reload_config_from_env():
@@ -912,14 +916,14 @@ def _reload_config_from_env():
     模块级变量在 import 时已求值；向导运行后 .env 变了，必须手动重读，
     否则后续 validate_config / 邮件发送仍用旧（空）值。
     """
-    global ROOM_ID, API_URL, RECIPIENT, SMTP_HOST, SMTP_PORT
+    global ROOM_ID, CID, RECIPIENT, SMTP_HOST, SMTP_PORT
     global SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_TLS
     global THRESHOLD, PRICE_PER_KWH, REPORT_CYCLE_DAYS, MONTHLY_CYCLE_DAYS, RETENTION_DAYS
     global ANOMALY_MIN_SAMPLES, ANOMALY_MULTIPLE, ANOMALY_MIN_USAGE, ANOMALY_COOLDOWN_DAYS
     global RECHARGE_CAP_MULT, SERVE_PORT, SERVE_HOST, INTERVAL_HOURS, LOCAL_URL
     env = _load_dotenv()
     ROOM_ID = env.get("XJTU_ROOM_ID") or os.environ.get("XJTU_ROOM_ID") or ROOM_ID
-    API_URL = f"https://ssn.xjtu.edu.cn/cems/mobile/meterAccount/electricity?roomId={ROOM_ID}"
+    CID = env.get("XJTU_CID") or os.environ.get("XJTU_CID") or ""
     RECIPIENT = env.get("XJTU_RECIPIENT") or os.environ.get("XJTU_RECIPIENT") or RECIPIENT
     SMTP_HOST = env.get("SMTP_HOST") or os.environ.get("SMTP_HOST") or SMTP_HOST
     SMTP_PORT = _env_num("SMTP_PORT", SMTP_PORT, int)
@@ -958,6 +962,8 @@ def validate_config():
             raise ValueError
     except (ValueError, TypeError):
         raise SystemExit(f"❌ XJTU_ROOM_ID 必须是正整数，当前为：{ROOM_ID!r}")
+    if not CID:
+        raise SystemExit("请在配置向导或 .env 中填写 XJTU_CID。")
     if not (SMTP_HOST and SMTP_USER and SMTP_PASS):
         raise SystemExit(
             "❌ SMTP 配置不完整：请在 .env 填写 SMTP_HOST / SMTP_USER / SMTP_PASS "
