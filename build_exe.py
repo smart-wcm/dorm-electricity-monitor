@@ -56,6 +56,7 @@ def build(onefile=False):
     ]
     cmd = [
         sys.executable, "-m", "PyInstaller",
+        "--noconfirm",                # dist 已存在时直接覆盖（否则再次打包会退出报错）
         "--add-data", str(helper) + os.pathsep + "school-window",
         "--clean",
         "--windowed",                 # 无控制台窗口（GUI 程序）
