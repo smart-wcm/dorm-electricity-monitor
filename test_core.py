@@ -8,8 +8,10 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
+from http.server import ThreadingHTTPServer
 from unittest.mock import patch, Mock
 
 import dorm_elec_auto as m
@@ -268,6 +270,112 @@ class TestSaveHistory(unittest.TestCase):
             for fn in os.listdir(d):
                 os.remove(os.path.join(d, fn))
             os.rmdir(d)
+
+
+class TestBridgeMode(unittest.TestCase):
+    def test_get_bridge_token_generates_and_reuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            tok_file = os.path.join(d, ".bridge_token")
+            with patch.object(m, "APP_DIR", d), patch.object(m, "BRIDGE_TOKEN_FILE", tok_file), patch.object(m, "BRIDGE_TOKEN", ""):
+                t1 = m.get_bridge_token()
+                t2 = m.get_bridge_token()
+                self.assertEqual(t1, t2)
+                self.assertEqual(len(t1), 32)
+                self.assertTrue(os.path.exists(tok_file))
+            with patch.object(m, "BRIDGE_TOKEN", "custom-secret-token"):
+                self.assertEqual(m.get_bridge_token(), "custom-secret-token")
+
+    def test_config_allows_bridge_mode_without_cid_or_web_login(self):
+        with patch.object(m, "ROOM_ID", "123"), patch.object(m, "CID", ""), \
+             patch.object(m, "WEB_LOGIN", False), patch.object(m, "BRIDGE_MODE", True), \
+             patch.object(m, "RECIPIENT", "a@b.com"), patch.object(m, "SMTP_HOST", "smtp.example.com"), \
+             patch.object(m, "SMTP_USER", "u@example.com"), patch.object(m, "SMTP_PASS", "pwd"):
+            self.assertTrue(m._config_complete())
+            m.validate_config()
+
+    def test_http_health_and_balance_endpoints(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = os.path.join(d, "dorm_balance.json")
+            deploy = os.path.join(d, "deploy")
+            chart = os.path.join(deploy, "chart.png")
+            report = os.path.join(deploy, "index.html")
+            tok = "a" * 32
+            with patch.object(m, "BRIDGE_TOKEN", tok), patch.object(m, "BRIDGE_MODE", True), \
+                 patch.object(m, "ROOM_ID", "1234"), patch.object(m, "STORE", store), \
+                 patch.object(m, "DEPLOY_DIR", deploy), patch.object(m, "CHART_PNG", chart), \
+                 patch.object(m, "REPORT_HTML", report), patch.object(m, "THRESHOLD", 10.0), \
+                 patch.object(m, "push_email_text") as mail:
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), m._LiveHandler)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                try:
+                    base = f"http://127.0.0.1:{port}"
+                    no_proxy = {"http": None, "https": None}
+
+                    # 401 unauthorized
+                    r_unauth = m.requests.get(f"{base}/api/health", timeout=5, proxies=no_proxy)
+                    self.assertEqual(r_unauth.status_code, 401)
+
+                    # 200 health
+                    r_ok = m.requests.get(f"{base}/api/health", headers={"X-Bridge-Token": tok}, timeout=5, proxies=no_proxy)
+                    self.assertEqual(r_ok.status_code, 200)
+                    self.assertEqual(r_ok.json()["mode"], "bridge")
+                    self.assertEqual(r_ok.json()["roomId"], "1234")
+
+                    # 400 room mismatch
+                    r_room = m.requests.post(
+                        f"{base}/api/balance",
+                        headers={"X-Bridge-Token": tok},
+                        json={"balance": 25.5, "roomId": "9999"},
+                        timeout=5, proxies=no_proxy,
+                    )
+                    self.assertEqual(r_room.status_code, 400)
+                    self.assertEqual(r_room.json()["error"], "room_mismatch")
+
+                    # 400 invalid balance
+                    for bad in (None, True, "abc", float("nan") if False else 9999999):
+                        r_bad = m.requests.post(
+                            f"{base}/api/balance",
+                            headers={"X-Bridge-Token": tok},
+                            json={"balance": bad, "roomId": "1234"},
+                            timeout=5, proxies=no_proxy,
+                        )
+                        self.assertEqual(r_bad.status_code, 400)
+
+                    # 200 valid balance triggers full pipeline (and low-balance mail since 8.5 <= 10.0)
+                    r_post = m.requests.post(
+                        f"{base}/api/balance",
+                        headers={"X-Bridge-Token": tok},
+                        json={"balance": 8.5, "roomId": "1234", "source": "ext-test"},
+                        timeout=10, proxies=no_proxy,
+                    )
+                    self.assertEqual(r_post.status_code, 200)
+                    body = r_post.json()
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["balance"], 8.5)
+                    self.assertEqual(body["history_count"], 1)
+                    self.assertTrue(os.path.exists(store))
+                    self.assertTrue(os.path.exists(chart))
+                    self.assertTrue(os.path.exists(report))
+                    mail.assert_called_once()
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+    def test_bridge_stale_watchdog_sends_mail_once_per_day(self):
+        now = int(time.time())
+        stale_hist = {"history": [{"t": now - 30 * 3600, "b": 20.0}], "last_success": now - 30 * 3600}
+        with tempfile.TemporaryDirectory() as d:
+            store = os.path.join(d, "dorm_balance.json")
+            with patch.object(m, "STORE", store), patch.object(m, "push_email_text") as mail:
+                m.save_history(stale_hist)
+                self.assertTrue(m._check_bridge_stale())
+                mail.assert_called_once()
+                self.assertIn("长时间未上报", mail.call_args.args[0])
+                # Second call inside 24h should NOT send a second email
+                self.assertTrue(m._check_bridge_stale())
+                self.assertEqual(mail.call_count, 1)
 
 
 if __name__ == "__main__":

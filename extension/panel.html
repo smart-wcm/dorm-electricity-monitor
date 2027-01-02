@@ -1,12 +1,341 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>交大宿舍电费</title><link rel="stylesheet" href="panel.css"></head>
-<body><main><header><strong>交大宿舍电费</strong><span id="flag">每 6 小时</span></header>
-<section><small>最近一次余额 · 元</small><div id="amount">—</div><small id="last">等待首次查询</small></section>
-<p id="status" role="status"></p>
-<form><label>本人房间 roomId<input name="room" pattern="[1-9][0-9]{0,11}" inputmode="numeric" required></label>
-<label>低余额提醒（元）<input name="threshold" type="number" min="0" step="0.01" value="10" required></label>
-<button id="query">登录学校并开始查询</button></form>
-<p id="next"></p><div class="buttons"><button id="test" hidden>35 秒后自动复测</button><button id="pause" hidden>暂停定时</button></div>
-<div id="history"></div>
-<footer>仅在学校官网登录。登录成功后保留此浏览器的登录状态即可，插件不保存学号、密码或 cid。浏览器关闭时错过的查询将在下次打开时补跑一次。</footer>
-</main><script src="panel.js"></script></body></html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>交大宿舍电费</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="" class="brand-icon">
+        <div class="brand-meta">
+          <strong>交大宿舍电费</strong>
+          <span id="flag" class="pill">待配置</span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button type="button" id="themeBtn" class="btn-icon" title="切换浅色/深色主题">🌙</button>
+        <button type="button" id="openFull" class="btn-ghost">完整面板</button>
+      </div>
+    </header>
+
+    <!-- 首次初始化向导（未配置 roomId 时显示） -->
+    <section id="onboarding" class="onboarding" hidden>
+      <div class="onboard-hero">
+        <h2>欢迎使用宿舍电费监控</h2>
+        <p>只需 3 步完成初始化，纯浏览器后台静默运行，不存密码或 cid。</p>
+      </div>
+      <div class="step-dots">
+        <span class="sdot active" data-s="1">1. 基础信息</span>
+        <span class="sdot" data-s="2">2. 推送通知</span>
+        <span class="sdot" data-s="3">3. 开始监控</span>
+      </div>
+      <div class="onboard-card" data-step="1">
+        <label>宿舍房间号 roomId <span class="req">*</span>
+          <input type="text" id="obRoom" inputmode="numeric" placeholder="例如 1234" required>
+        </label>
+        <div class="grid-2">
+          <label>低余额预警线（元）
+            <input type="number" id="obThreshold" min="0" step="0.5" value="10">
+          </label>
+          <label>电价（元/度，可选）
+            <input type="number" id="obPrice" min="0" step="0.01" value="0" placeholder="留 0 不折算">
+          </label>
+        </div>
+        <div class="ob-actions">
+          <button type="button" id="obNext1" class="btn-primary">下一步</button>
+        </div>
+      </div>
+      <div class="onboard-card" data-step="2" hidden>
+        <p class="ob-tip">推荐 <strong>Server 酱</strong>（免费微信推送）：打开 <code>sct.ftqq.com</code> 微信登录复制 SendKey 即可。也可先跳过，后续在「推送」页配置。</p>
+        <label>Server 酱 SendKey（可选）
+          <input type="password" id="obSendKey" placeholder="SCT...（留空则跳过）" autocomplete="off">
+        </label>
+        <div class="ob-actions">
+          <button type="button" id="obBack2" class="btn-secondary">上一步</button>
+          <button type="button" id="obNext2" class="btn-primary">下一步</button>
+        </div>
+      </div>
+      <div class="onboard-card" data-step="3" hidden>
+        <div class="ob-summary" id="obSummary"></div>
+        <p class="ob-tip">点击下方按钮后，若当前浏览器已登录交大账号会自动静默取数；未登录则会打开官网登录页（<code>login.xjtu.edu.cn</code>）。</p>
+        <div class="ob-actions">
+          <button type="button" id="obBack3" class="btn-secondary">上一步</button>
+          <button type="button" id="obFinish" class="btn-primary">保存并登录查询</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 主仪表盘 -->
+    <div id="dashboard" class="dashboard">
+      <aside class="sidebar">
+        <section class="hero">
+          <div class="hero-top">
+            <div>
+              <small class="hero-label">当前宿舍电费余额 · 元</small>
+              <div id="amount">—</div>
+              <small id="last" class="hero-sub">等待首次查询</small>
+            </div>
+            <button type="button" id="keepAliveBtn" class="btn-chip">检测保活</button>
+          </div>
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <small>近 24h 用电</small>
+              <b id="kpi24">—</b>
+              <em id="kpi24Sub"></em>
+            </div>
+            <div class="kpi-card">
+              <small>日均 / 预计可用</small>
+              <b id="kpiAvg">—</b>
+              <em id="kpiAvgSub"></em>
+            </div>
+            <div class="kpi-card">
+              <small id="kpiRecLabel">近 7 天充值</small>
+              <b id="kpiRec">—</b>
+              <em id="kpiRecSub"></em>
+            </div>
+            <div class="kpi-card">
+              <small>会话保活</small>
+              <b id="kpiSession">待检测</b>
+              <em id="kpiSessionSub"></em>
+            </div>
+          </div>
+        </section>
+
+        <p id="status" class="status-bar" role="status"></p>
+
+        <div class="quick-actions">
+          <button type="button" id="queryBtn" class="btn-primary">立即查询并启用定时</button>
+          <button type="button" id="pauseBtn" class="btn-secondary" hidden>暂停定时</button>
+          <button type="button" id="testBtn" class="btn-secondary" hidden>35s 复测</button>
+        </div>
+        <p id="next" class="next-line"></p>
+      </aside>
+
+      <section class="content-area">
+        <nav class="tabs" role="tablist">
+          <button type="button" class="tab active" data-tab="overview">概览</button>
+          <button type="button" class="tab" data-tab="records">记录</button>
+          <button type="button" class="tab" data-tab="notify">推送</button>
+          <button type="button" class="tab" data-tab="settings">设置</button>
+        </nav>
+
+        <!-- Tab 1: 概览 -->
+        <div class="tab-pane active" data-pane="overview">
+          <div class="chart-card">
+            <div class="chart-head">
+              <strong>用电趋势图</strong>
+              <div class="chart-tools">
+                <div class="seg-btns">
+                  <button type="button" id="range7" class="seg active">7 天</button>
+                  <button type="button" id="range30" class="seg">30 天</button>
+                </div>
+                <button type="button" id="savePngBtn" class="btn-mini">保存图片</button>
+              </div>
+            </div>
+            <div class="chart-wrap">
+              <canvas id="trendChart" width="600" height="220"></canvas>
+              <div id="chartTip" class="chart-tip" hidden></div>
+            </div>
+            <div class="chart-legend">
+              <span><i class="dot bal"></i>余额折线</span>
+              <span><i class="dot use"></i>日用电</span>
+              <span><i class="dot anom"></i>异常</span>
+              <span><i class="dot rec"></i>充值(封顶)</span>
+              <span><i class="dot warn"></i>预警线</span>
+            </div>
+          </div>
+
+          <div class="mini-card">
+            <div class="mini-head">
+              <span>异常检测状态</span>
+              <span id="anomBadge" class="tag neutral">积累中</span>
+            </div>
+            <p id="anomText" class="hint-line">至少积累 20 条记录后自动启用异常用电检测。</p>
+          </div>
+        </div>
+
+        <!-- Tab 2: 记录 -->
+        <div class="tab-pane" data-pane="records">
+          <div class="card">
+            <div class="card-head">
+              <strong>历史存档（<span id="histCount">0</span> 条）</strong>
+              <div class="inline-btns">
+                <button type="button" id="exportBtn" class="btn-mini">导出 JSON</button>
+                <button type="button" id="importBtn" class="btn-mini">导入 JSON</button>
+                <input type="file" id="importFile" accept=".json,application/json" hidden>
+              </div>
+            </div>
+            <p id="importResult" class="hint-line"></p>
+            <div id="history" class="history-list"></div>
+          </div>
+        </div>
+
+        <!-- Tab 3: 推送 -->
+        <div class="tab-pane" data-pane="notify">
+          <div class="card">
+            <label class="check-row strong-row">
+              <input type="checkbox" id="desktopNotifyEnabled" checked>
+              <span>启用浏览器桌面弹窗通知（点击可直达重登或仪表盘）</span>
+            </label>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <strong>远程推送（Webhook）</strong>
+              <label class="switch-inline">
+                <input type="checkbox" id="webhookEnabled">
+                <span>启用</span>
+              </label>
+            </div>
+            <label>推送通道
+              <select id="webhookChannel">
+                <option value="serverchan">Server 酱（微信 · 免费推荐）</option>
+                <option value="bark">Bark（iOS · 免费推荐）</option>
+                <option value="feishu">飞书机器人（宿舍群推荐）</option>
+                <option value="wecom">企业微信机器人</option>
+                <option value="dingtalk">钉钉机器人</option>
+                <option value="pushplus">PushPlus（微信 · 需实名）</option>
+                <option value="custom">自定义 JSON Webhook</option>
+              </select>
+            </label>
+            <p id="channelTip" class="channel-tip"></p>
+            <label id="webhookUrlWrap">推送地址 / URL
+              <input type="url" id="webhookUrl" placeholder="https://...">
+            </label>
+            <label id="webhookTokenWrap">SendKey / Token / Key
+              <input type="password" id="webhookToken" placeholder="粘贴密钥" autocomplete="off">
+            </label>
+
+            <div class="sub-title">触发条件</div>
+            <div class="checks-grid">
+              <label class="check-row"><input type="checkbox" id="notifyLow" checked><span>低余额预警（防刷屏）</span></label>
+              <label class="check-row"><input type="checkbox" id="notifyRecharge" checked><span>充值到账提醒</span></label>
+              <label class="check-row"><input type="checkbox" id="notifyAnomaly" checked><span>异常用电提醒</span></label>
+              <label class="check-row"><input type="checkbox" id="notifyExpired" checked><span>登录失效提醒</span></label>
+              <label class="check-row"><input type="checkbox" id="notifyFail" checked><span>持续失败提醒</span></label>
+              <label class="check-row"><input type="checkbox" id="notifyWeekly" checked><span>Markdown 周报</span></label>
+              <label class="check-row"><input type="checkbox" id="notifyMonthly" checked><span>Markdown 月报</span></label>
+              <label class="check-row"><input type="checkbox" id="notifyDaily"><span>每日电费日报</span></label>
+            </div>
+
+            <div class="grid-2 compact">
+              <label>低余额冷却（小时）
+                <input type="number" id="lowCooldownHours" min="0" max="720" step="1" value="24">
+              </label>
+              <label>充值最小触发（元）
+                <input type="number" id="rechargeMinAmount" min="0.01" step="0.5" value="1">
+              </label>
+            </div>
+
+            <div class="btn-row">
+              <button type="button" id="saveWebhook" class="btn-primary">保存并授权</button>
+              <button type="button" id="testWebhook" class="btn-secondary">发送测试</button>
+            </div>
+            <p id="webhookResult" class="hint-line"></p>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><strong>最近推送记录</strong></div>
+            <div id="pushLog" class="history-list small-list"></div>
+          </div>
+        </div>
+
+        <!-- Tab 4: 设置 -->
+        <div class="tab-pane" data-pane="settings">
+          <div class="card">
+            <div class="card-head"><strong>基础设置</strong></div>
+            <div class="grid-2">
+              <label>本人房间 roomId
+                <input type="text" id="setRoom" inputmode="numeric" placeholder="例如 1234">
+              </label>
+              <label>低余额预警线（元）
+                <input type="number" id="setThreshold" min="0" step="0.5" value="10">
+              </label>
+              <label>电价（元/度，0=不折算）
+                <input type="number" id="setPrice" min="0" step="0.01" value="0">
+              </label>
+              <label>抓取间隔（小时，最小 0.5）
+                <input type="number" id="setInterval" min="0.5" max="168" step="0.5" value="6">
+              </label>
+            </div>
+            <div class="grid-2 compact">
+              <label class="check-row"><input type="checkbox" id="setKeepAlive" checked><span>启用会话定时保活</span></label>
+              <label>保活间隔（分钟）
+                <input type="number" id="setKeepAliveMin" min="5" max="240" step="1" value="25">
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <strong>高级参数（迁移自桌面端）</strong>
+              <button type="button" id="resetAdvBtn" class="btn-mini">恢复默认</button>
+            </div>
+            <div class="grid-2">
+              <label>周报周期（天）
+                <input type="number" id="setReportDays" min="1" max="90" step="1" value="7">
+              </label>
+              <label>月报周期（天）
+                <input type="number" id="setMonthlyDays" min="7" max="365" step="1" value="30">
+              </label>
+              <label>存档保留（天）
+                <input type="number" id="setRetentionDays" min="7" max="1000" step="1" value="100">
+              </label>
+              <label>充值柱封顶倍数
+                <input type="number" id="setRechargeCap" min="1" max="20" step="0.5" value="2">
+              </label>
+              <label>异常最少记录数
+                <input type="number" id="setAnomSamples" min="5" max="500" step="1" value="20">
+              </label>
+              <label>异常倍数阈值
+                <input type="number" id="setAnomMult" min="1.1" max="50" step="0.1" value="3">
+              </label>
+              <label>异常最小消耗（元）
+                <input type="number" id="setAnomMinUse" min="0" max="1000" step="0.5" value="5">
+              </label>
+              <label>异常冷却（天）
+                <input type="number" id="setAnomCool" min="0" max="30" step="1" value="1">
+              </label>
+              <label>连续失败提醒（小时）
+                <input type="number" id="setFailHours" min="1" max="720" step="1" value="24">
+              </label>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="saveSettings" class="btn-primary">保存设置</button>
+            </div>
+            <p id="settingsResult" class="hint-line"></p>
+          </div>
+
+          <details class="card-collapse">
+            <summary>桌面端联动（可选 · 方案 A）</summary>
+            <div class="collapse-body">
+              <label class="check-row">
+                <input type="checkbox" id="bridgeEnabled">
+                <span>查询成功后同步推送到本地桌面端（127.0.0.1:8765）</span>
+              </label>
+              <label>本地接收地址
+                <input type="url" id="bridgeUrl" value="http://127.0.0.1:8765/api/balance">
+              </label>
+              <label>联动密钥（桌面托盘右键「复制插件联动密钥」）
+                <input type="password" id="bridgeToken" placeholder="粘贴 32 位密钥" autocomplete="off">
+              </label>
+              <div class="btn-row">
+                <button type="button" id="saveBridge" class="btn-primary">保存联动配置</button>
+                <button type="button" id="testBridge" class="btn-secondary">测试联动</button>
+              </div>
+              <p id="bridgeResult" class="hint-line"></p>
+            </div>
+          </details>
+        </div>
+      </section>
+    </div>
+
+    <footer>仅在学校官网登录，不保存学号、密码或 cid。优先后台静默抓取，仅在会话过期时打开登录页。</footer>
+  </div>
+  <script src="helpers.js"></script>
+  <script src="panel.js"></script>
+</body>
+</html>

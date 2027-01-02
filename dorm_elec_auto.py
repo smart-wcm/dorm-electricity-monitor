@@ -34,6 +34,10 @@ import json
 import time
 import os
 import io
+import math
+import hmac
+import secrets
+import tempfile
 import logging
 import logging.handlers
 import argparse
@@ -42,6 +46,7 @@ import sys
 import socket
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 
 # ===================== 1. 配置区 =====================
 def app_dir():
@@ -105,6 +110,8 @@ def _env_num(key, default, cast):
 
 ROOM_ID = _LOCAL_ENV.get("XJTU_ROOM_ID") or os.environ.get("XJTU_ROOM_ID") or ""
 WEB_LOGIN = (_LOCAL_ENV.get("XJTU_WEB_LOGIN") or os.getenv("XJTU_WEB_LOGIN")) == "1"
+BRIDGE_MODE = (_LOCAL_ENV.get("XJTU_BRIDGE_MODE") or os.environ.get("XJTU_BRIDGE_MODE")) == "1"
+BRIDGE_TOKEN = _LOCAL_ENV.get("XJTU_BRIDGE_TOKEN") or os.environ.get("XJTU_BRIDGE_TOKEN") or ""
 CID = _LOCAL_ENV.get("XJTU_CID") or os.environ.get("XJTU_CID") or ""
 API_URL = "https://ssn.xjtu.edu.cn/cems/mobile/meterAccount/electricity"
 
@@ -170,8 +177,43 @@ DEPLOY_DIR = os.path.join(APP_DIR, "deploy")  # 部署目录（绝对路径，�
 CHART_PNG = os.path.join(DEPLOY_DIR, "chart.png")   # 趋势图（同时供网页实时读取）
 REPORT_HTML = os.path.join(DEPLOY_DIR, "index.html")  # 网页报告(部署用)
 LOG_FILE = os.path.join(APP_DIR, "dorm_monitor.log")  # 运行日志（绝对路径，避免依赖启动 cwd）
+BRIDGE_TOKEN_FILE = os.path.join(APP_DIR, ".bridge_token")
+_BRIDGE_TOKEN_LOCK = threading.Lock()
+_PIPELINE_LOCK = threading.Lock()
 # 日志器（handler 在 main() 里按运行环境挂载，避免导入即写文件）
 log = logging.getLogger("dorm_monitor")
+
+
+def get_bridge_token():
+    """返回浏览器插件联动密钥。
+
+    若配置了 XJTU_BRIDGE_TOKEN 则直接返回；否则读写 APP_DIR/.bridge_token，
+    文件不存在时生成 32 位十六进制随机密钥并原子落盘。绝不在日志中打印该值。
+    """
+    if BRIDGE_TOKEN:
+        return BRIDGE_TOKEN
+    with _BRIDGE_TOKEN_LOCK:
+        try:
+            with open(BRIDGE_TOKEN_FILE, "r", encoding="utf-8") as f:
+                tok = f.read().strip()
+                if tok:
+                    return tok
+        except FileNotFoundError:
+            pass
+        tok = secrets.token_hex(16)
+        os.makedirs(APP_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=APP_DIR, prefix=".bridge_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(tok + "\n")
+            os.replace(tmp, BRIDGE_TOKEN_FILE)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        return tok
 
 # 托盘读取的运行状态；只存内存，不写入存档。
 _STATUS_LOCK = threading.Lock()
@@ -244,6 +286,100 @@ class _LiveHandler(SimpleHTTPRequestHandler):
         self.send_header("Pragma", "no-cache")
         self.send_header("Expires", "0")
         super().end_headers()
+
+    def _send_api_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Token")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+
+    def _send_json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self._send_api_headers()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_bridge_auth(self):
+        provided = (self.headers.get("X-Bridge-Token") or "").strip()
+        expected = get_bridge_token()
+        if not provided or not hmac.compare_digest(provided, expected):
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return False
+        return True
+
+    def do_OPTIONS(self):
+        path = urlparse(self.path).path
+        if path.startswith("/api/"):
+            self.send_response(204)
+            self._send_api_headers()
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/api/health":
+            if not self._check_bridge_auth():
+                return
+            mode = "bridge" if BRIDGE_MODE else ("web" if WEB_LOGIN else "cid")
+            self._send_json(200, {"ok": True, "mode": mode, "roomId": ROOM_ID})
+            return
+        super().do_GET()
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path != "/api/balance":
+            self._send_json(404, {"ok": False, "error": "not_found"})
+            return
+        if not self._check_bridge_auth():
+            return
+        raw_len = self.headers.get("Content-Length")
+        try:
+            length = int(raw_len) if raw_len is not None else -1
+        except ValueError:
+            length = -1
+        if length <= 0 or length > 4096:
+            code = 413 if length > 4096 else 400
+            self._send_json(code, {"ok": False, "error": "invalid_length"})
+            return
+        try:
+            raw_body = self.rfile.read(length)
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"ok": False, "error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"ok": False, "error": "invalid_payload"})
+            return
+        raw_bal = payload.get("balance")
+        if isinstance(raw_bal, bool) or not isinstance(raw_bal, (int, float, str)):
+            self._send_json(400, {"ok": False, "error": "invalid_balance"})
+            return
+        try:
+            bal = float(str(raw_bal).strip())
+        except (ValueError, TypeError):
+            self._send_json(400, {"ok": False, "error": "invalid_balance"})
+            return
+        if not math.isfinite(bal) or bal < -1000 or bal > 100000:
+            self._send_json(400, {"ok": False, "error": "invalid_balance"})
+            return
+        req_room = payload.get("roomId")
+        if req_room is not None and ROOM_ID:
+            if str(req_room).strip() != str(ROOM_ID).strip():
+                self._send_json(400, {"ok": False, "error": "room_mismatch"})
+                return
+        source = str(payload.get("source") or "extension")[:24]
+        try:
+            summary = _record_balance(bal, source=source)
+        except Exception as e:
+            log.exception("处理插件上报失败: %s", e)
+            self._send_json(500, {"ok": False, "error": "internal_error"})
+            return
+        self._send_json(200, {"ok": True, **summary})
+
     def log_message(self, *args):
         pass  # 静默
 
@@ -916,7 +1052,7 @@ def push_email_img(subject, html, chart_bytes):
 # ===================== 10. 主流程 =====================
 def _config_complete():
     """判断 .env 中关键字段是否齐全（用于决定是否弹首次配置向导）。"""
-    return bool(ROOM_ID and (CID or WEB_LOGIN) and RECIPIENT and SMTP_HOST and SMTP_USER and SMTP_PASS)
+    return bool(ROOM_ID and (CID or WEB_LOGIN or BRIDGE_MODE) and RECIPIENT and SMTP_HOST and SMTP_USER and SMTP_PASS)
 
 
 def _reload_config_from_env():
@@ -925,7 +1061,7 @@ def _reload_config_from_env():
     模块级变量在 import 时已求值；向导运行后 .env 变了，必须手动重读，
     否则后续 validate_config / 邮件发送仍用旧（空）值。
     """
-    global ROOM_ID, CID, WEB_LOGIN, RECIPIENT, SMTP_HOST, SMTP_PORT
+    global ROOM_ID, CID, WEB_LOGIN, BRIDGE_MODE, BRIDGE_TOKEN, RECIPIENT, SMTP_HOST, SMTP_PORT
     global SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_TLS
     global THRESHOLD, PRICE_PER_KWH, REPORT_CYCLE_DAYS, MONTHLY_CYCLE_DAYS, RETENTION_DAYS
     global ANOMALY_MIN_SAMPLES, ANOMALY_MULTIPLE, ANOMALY_MIN_USAGE, ANOMALY_COOLDOWN_DAYS
@@ -933,6 +1069,8 @@ def _reload_config_from_env():
     env = _load_dotenv()
     ROOM_ID = env.get("XJTU_ROOM_ID") or os.environ.get("XJTU_ROOM_ID") or ROOM_ID
     WEB_LOGIN = (env.get("XJTU_WEB_LOGIN") or os.getenv("XJTU_WEB_LOGIN")) == "1"
+    BRIDGE_MODE = (env.get("XJTU_BRIDGE_MODE") or os.environ.get("XJTU_BRIDGE_MODE")) == "1"
+    BRIDGE_TOKEN = env.get("XJTU_BRIDGE_TOKEN") or os.environ.get("XJTU_BRIDGE_TOKEN") or BRIDGE_TOKEN
     CID = env.get("XJTU_CID") or os.environ.get("XJTU_CID") or ""
     RECIPIENT = env.get("XJTU_RECIPIENT") or os.environ.get("XJTU_RECIPIENT") or RECIPIENT
     SMTP_HOST = env.get("SMTP_HOST") or os.environ.get("SMTP_HOST") or SMTP_HOST
@@ -972,8 +1110,8 @@ def validate_config():
             raise ValueError
     except (ValueError, TypeError):
         raise SystemExit(f"❌ XJTU_ROOM_ID 必须是正整数，当前为：{ROOM_ID!r}")
-    if not CID and not WEB_LOGIN:
-        raise SystemExit("请在配置向导或 .env 中填写 XJTU_CID。")
+    if not CID and not WEB_LOGIN and not BRIDGE_MODE:
+        raise SystemExit("请在配置向导或 .env 中填写 XJTU_CID，或启用 XJTU_WEB_LOGIN / XJTU_BRIDGE_MODE。")
     if not (SMTP_HOST and SMTP_USER and SMTP_PASS):
         raise SystemExit(
             "❌ SMTP 配置不完整：请在 .env 填写 SMTP_HOST / SMTP_USER / SMTP_PASS "
@@ -994,6 +1132,109 @@ def query_balance():
         WEB_LOGIN = True
         return balance
     return fetch_balance()
+
+
+def _record_balance(bal, source="auto"):
+    """将余额写入存档并执行预警、异常检测、周/月报、画图与报告生成流水线。"""
+    now = int(time.time())
+    with _PIPELINE_LOCK:
+        h = load_history()
+        h["last_success"] = now
+        h["history"], last24, avg_day = compute(h["history"], bal)
+        _update_status(balance=bal, last_run=now, last_success=now, last24=last24,
+                       avg_day=avg_day, history_count=len(h["history"]), last_error="")
+        save_history(h)
+        kwh = f" | 约 {last24/PRICE_PER_KWH:.2f} 度" if PRICE_PER_KWH > 0 else ""
+        log.info("[%s] 当前余额 ¥%.2f | 近24h ¥%.2f%s | 日均 ¥%.2f", source, bal, last24, kwh, avg_day)
+
+        # 低余额预警（每次）
+        if bal <= THRESHOLD:
+            title = f"⚠️ 宿舍电费仅剩 ¥{bal:.2f}"
+            body = (f"低于预警线 {THRESHOLD:.0f} 元，该充值了！\n"
+                    f"近24h用电 ¥{last24:.2f}，日均约 ¥{avg_day:.2f}。")
+            push_email_text(title, body)
+            log.info("低余额预警已发送")
+
+        # 异常用电检测（积累足够数据后）
+        is_anom, info = detect_anomaly(h["history"])
+        if is_anom and (now - h.get("last_anomaly", 0) >= ANOMALY_COOLDOWN_DAYS * 86400):
+            title = "⚠️ 宿舍用电异常提醒"
+            body = (f"检测到近期用电量明显偏高：\n"
+                    f"本次消耗 ¥{info['last_usage']:.2f}（约 ¥{info['last_rate']:.2f}/天），\n"
+                    f"平时约 ¥{info['baseline']:.2f}/天，已达基线 {info['last_rate']/info['baseline']:.1f} 倍。\n"
+                    f"可能是忘记关电器 / 电器故障 / 漏电，建议留意。")
+            push_email_text(title, body)
+            h["last_anomaly"] = now
+            save_history(h)
+            log.info("检测到异常用电，已发送提醒邮件")
+
+        # 周报 / 月报：按周期生成对应版本的趋势图作为邮件附件
+        history = h["history"]
+        data_span = (now - history[0]["t"]) if len(history) > 1 else 0
+
+        # 周报：每 7 天，发送「近一周·手机版」趋势图（须先积累满 7 天数据，首周不发）
+        weekly_due = (data_span >= REPORT_CYCLE_DAYS * 86400
+                      and now - h.get("last_report", 0) >= REPORT_CYCLE_DAYS * 86400)
+        if weekly_due:
+            wk_chart = gen_chart(history, mobile=True, ndays=REPORT_CYCLE_DAYS)
+            text = (f"当前余额 ¥{bal:.2f}，近24h用电 ¥{last24:.2f}，日均约 ¥{avg_day:.2f}。"
+                    + (f" 约 {last24/PRICE_PER_KWH:.2f} 度。" if PRICE_PER_KWH > 0 else ""))
+            push_email_img(f"宿舍用电周报（近{REPORT_CYCLE_DAYS}天）", f"<p>{text}</p>",
+                           wk_chart)
+            h["last_report"] = now
+            save_history(h)
+            log.info("已推送周报（近一周·手机版趋势图）")
+        else:
+            log.info("数据积累中（已满 %.1f 天 / 周报需 %d 天），暂不发送周报",
+                     data_span / 86400, REPORT_CYCLE_DAYS)
+
+        # 月报：每 30 天，发送「近30天·桌面横版」趋势图（须先积累满 30 天数据）
+        monthly_due = (data_span >= MONTHLY_CYCLE_DAYS * 86400
+                       and now - h.get("last_monthly", 0) >= MONTHLY_CYCLE_DAYS * 86400)
+        if monthly_due:
+            mo_chart = gen_chart(history, mobile=False, ndays=MONTHLY_CYCLE_DAYS)
+            text = (f"当前余额 ¥{bal:.2f}，近30天日均约 ¥{avg_day:.2f}。"
+                    + (f" 近24h约 {last24/PRICE_PER_KWH:.2f} 度。" if PRICE_PER_KWH > 0 else ""))
+            push_email_img(f"宿舍用电月报（近{MONTHLY_CYCLE_DAYS}天）", f"<p>{text}</p>",
+                           mo_chart)
+            h["last_monthly"] = now
+            save_history(h)
+            log.info("已推送月报（近30天·桌面横版趋势图）")
+
+        # 本地默认图表（近30天）+ 网页报告，放最后刷新，确保 chart.png 始终是默认版
+        chart_png = gen_chart(h["history"])
+        gen_report(h["history"], chart_png)
+        _update_status(state="success", last_error="", history_count=len(h["history"]))
+        log.info("=== 本轮运行结束 ===")
+        return {
+            "balance": bal,
+            "last24": last24,
+            "avg_day": avg_day,
+            "history_count": len(h["history"]),
+        }
+
+
+def _check_bridge_stale():
+    """插件被动模式看门狗：超过 FAIL_ALERT_HOURS 未收到插件上报时发送提醒邮件。"""
+    now = int(time.time())
+    with _PIPELINE_LOCK:
+        h = load_history()
+        last_ok = h.get("last_success") or 0
+        history_count = len(h.get("history", []))
+        if last_ok and (now - last_ok) >= FAIL_ALERT_HOURS * 3600:
+            last_stale_alert = h.get("last_stale_alert") or 0
+            if (now - last_stale_alert) >= 24 * 3600:
+                push_email_text(
+                    "⚠️ 浏览器插件长时间未上报电费",
+                    f"自 {_fmt_ts(last_ok)} 以来未收到浏览器插件上报的电费数据。\n"
+                    "请检查浏览器是否保持开启、插件是否已启用并登录学校账号。")
+                h["last_stale_alert"] = now
+                save_history(h)
+                log.warning("插件已超过 %d 小时未上报，已发送提醒邮件。", FAIL_ALERT_HOURS)
+            _update_status(state="error", last_error="插件长时间未上报",
+                           last_success=last_ok, history_count=history_count)
+            return True
+    return False
 
 
 def _run_once():
@@ -1055,75 +1296,8 @@ def _run_once():
         _update_status(state="error", last_error=str(e),
                        history_count=len(h.get("history", [])))
         return False
-    else:
-        h["last_success"] = now
 
-    h["history"], last24, avg_day = compute(h["history"], bal)
-    _update_status(balance=bal, last_success=now, last24=last24,
-                   avg_day=avg_day, history_count=len(h["history"]))
-    save_history(h)
-    kwh = f" | 约 {last24/PRICE_PER_KWH:.2f} 度" if PRICE_PER_KWH > 0 else ""
-    log.info("当前余额 ¥%.2f | 近24h ¥%.2f%s | 日均 ¥%.2f", bal, last24, kwh, avg_day)
-
-    # 低余额预警（每次）
-    if bal <= THRESHOLD:
-        title = f"⚠️ 宿舍电费仅剩 ¥{bal:.2f}"
-        body = (f"低于预警线 {THRESHOLD:.0f} 元，该充值了！\n"
-                f"近24h用电 ¥{last24:.2f}，日均约 ¥{avg_day:.2f}。")
-        push_email_text(title, body)
-        log.info("低余额预警已发送")
-
-    # 异常用电检测（积累足够数据后）
-    is_anom, info = detect_anomaly(h["history"])
-    if is_anom and (now - h.get("last_anomaly", 0) >= ANOMALY_COOLDOWN_DAYS * 86400):
-        title = "⚠️ 宿舍用电异常提醒"
-        body = (f"检测到近期用电量明显偏高：\n"
-                f"本次消耗 ¥{info['last_usage']:.2f}（约 ¥{info['last_rate']:.2f}/天），\n"
-                f"平时约 ¥{info['baseline']:.2f}/天，已达基线 {info['last_rate']/info['baseline']:.1f} 倍。\n"
-                f"可能是忘记关电器 / 电器故障 / 漏电，建议留意。")
-        push_email_text(title, body)
-        h["last_anomaly"] = now
-        save_history(h)
-        log.info("检测到异常用电，已发送提醒邮件")
-
-    # 周报 / 月报：按周期生成对应版本的趋势图作为邮件附件
-    history = h["history"]
-    data_span = (now - history[0]["t"]) if len(history) > 1 else 0
-
-    # 周报：每 7 天，发送「近一周·手机版」趋势图（须先积累满 7 天数据，首周不发）
-    weekly_due = (data_span >= REPORT_CYCLE_DAYS * 86400
-                  and now - h.get("last_report", 0) >= REPORT_CYCLE_DAYS * 86400)
-    if weekly_due:
-        wk_chart = gen_chart(history, mobile=True, ndays=REPORT_CYCLE_DAYS)
-        text = (f"当前余额 ¥{bal:.2f}，近24h用电 ¥{last24:.2f}，日均约 ¥{avg_day:.2f}。"
-                + (f" 约 {last24/PRICE_PER_KWH:.2f} 度。" if PRICE_PER_KWH > 0 else ""))
-        push_email_img(f"宿舍用电周报（近{REPORT_CYCLE_DAYS}天）", f"<p>{text}</p>",
-                       wk_chart)
-        h["last_report"] = now
-        save_history(h)
-        log.info("已推送周报（近一周·手机版趋势图）")
-    else:
-        log.info("数据积累中（已满 %.1f 天 / 周报需 %d 天），暂不发送周报",
-                 data_span / 86400, REPORT_CYCLE_DAYS)
-
-    # 月报：每 30 天，发送「近30天·桌面横版」趋势图（须先积累满 30 天数据）
-    monthly_due = (data_span >= MONTHLY_CYCLE_DAYS * 86400
-                   and now - h.get("last_monthly", 0) >= MONTHLY_CYCLE_DAYS * 86400)
-    if monthly_due:
-        mo_chart = gen_chart(history, mobile=False, ndays=MONTHLY_CYCLE_DAYS)
-        text = (f"当前余额 ¥{bal:.2f}，近30天日均约 ¥{avg_day:.2f}。"
-                + (f" 近24h约 {last24/PRICE_PER_KWH:.2f} 度。" if PRICE_PER_KWH > 0 else ""))
-        push_email_img(f"宿舍用电月报（近{MONTHLY_CYCLE_DAYS}天）", f"<p>{text}</p>",
-                       mo_chart)
-        h["last_monthly"] = now
-        save_history(h)
-        log.info("已推送月报（近30天·桌面横版趋势图）")
-
-    # 本地默认图表（近30天）+ 网页报告，放最后刷新，确保 chart.png 始终是默认版
-    chart_png = gen_chart(h["history"])
-    gen_report(h["history"], chart_png)
-    _update_status(state="success", last_error="", history_count=len(h["history"]))
-    log.info("=== 本轮运行结束 ===")
+    _record_balance(bal, source="web" if WEB_LOGIN else "cid")
     return True
 
 
@@ -1137,6 +1311,19 @@ def _service_loop(stop_event, wake_event):
 def _service_loop_inner(stop_event, wake_event):
     """后台服务循环；wake_event.set() 可让下一轮立即开始。"""
     while not stop_event.is_set():
+        if BRIDGE_MODE and not _login_requested.is_set():
+            try:
+                _check_bridge_stale()
+            except Exception as e:
+                log.exception("插件看门狗检查异常（服务继续）: %s", e)
+            sleep_hours = min(INTERVAL_HOURS, 1.0)
+            if stop_event.is_set():
+                break
+            next_run = time.time() + sleep_hours * 3600
+            _update_status(next_run=next_run)
+            wake_event.wait(sleep_hours * 3600)
+            wake_event.clear()
+            continue
         try:
             _run_once()
         except Exception as e:
@@ -1226,8 +1413,11 @@ def main():
         return
 
     # ===== 单次/服务模式分发 =====
-    if WEB_LOGIN:
+    if WEB_LOGIN and not BRIDGE_MODE:
         _login_requested.set()
+    if BRIDGE_MODE:
+        get_bridge_token()
+        log.info("已启用浏览器插件联动模式（等待 POST /api/balance 推送，不主动弹 WebView2）。")
     if args.once:
         try:
             if not _run_once():
@@ -1271,6 +1461,7 @@ def main():
             request_stop=stop_event.set,
             local_url=LOCAL_URL,
             log_file=LOG_FILE,
+            get_bridge_token=get_bridge_token,
         )
     except Exception:
         log.exception("系统托盘运行异常，后台服务继续。")

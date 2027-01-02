@@ -109,6 +109,7 @@ def _save(app_dir, vals):
         "XJTU_ROOM_ID": vals["room"],
         "XJTU_CID": vals["cid"],
         "XJTU_WEB_LOGIN": "1" if vals.get("web_login") else "0",
+        "XJTU_BRIDGE_MODE": "1" if vals.get("bridge_mode") else "0",
         "XJTU_RECIPIENT": vals["to"],
         "SMTP_HOST": vals["host"],
         "SMTP_PORT": vals["port"],
@@ -156,6 +157,7 @@ def run_first_setup(app_dir=None):
     old = _load_existing(app_dir)
 
     # ---- 表单变量 ----
+    v_bridge_mode = tk.BooleanVar(value=old.get("XJTU_BRIDGE_MODE", "0") == "1")
     v_web_login = tk.BooleanVar(value=old.get("XJTU_WEB_LOGIN", "1" if not old.get("XJTU_CID") else "0") == "1")
     v_cid = tk.StringVar(value=old.get("XJTU_CID", ""))
     v_room = tk.StringVar(value=old.get("XJTU_ROOM_ID", ""))
@@ -192,10 +194,13 @@ def run_first_setup(app_dir=None):
     methods = ttk.Frame(basic)
     methods.grid(row=1, column=1, sticky="w", **pad)
     def toggle_web():
-        cid_box.configure(state="disabled" if v_web_login.get() else "normal")
+        need_cid = not v_web_login.get() and not v_bridge_mode.get()
+        cid_box.configure(state="normal" if need_cid else "disabled")
+    ttk.Checkbutton(methods, text="用浏览器插件推送（配合桌面端发邮件/画图）", variable=v_bridge_mode,
+                    command=toggle_web).pack(anchor="w")
     ttk.Checkbutton(methods, text="用学校网页登录，每轮自动查询", variable=v_web_login,
                     command=toggle_web).pack(anchor="w")
-    ttk.Label(methods, text="登录后窗口自动隐藏。取消勾选可手填 cid。").pack(anchor="w")
+    ttk.Label(methods, text="插件推送或网页登录模式下无需手填 cid。").pack(anchor="w")
     cid_box = ttk.Entry(methods, textvariable=v_cid, width=40, show="*")
     cid_box.pack(anchor="w")
     toggle_web()
@@ -275,6 +280,7 @@ def run_first_setup(app_dir=None):
             "room": v_room.get().strip(),
             "cid": v_cid.get().strip(),
             "web_login": v_web_login.get(),
+            "bridge_mode": v_bridge_mode.get(),
             "to": v_to.get().strip(),
             "host": v_host.get().strip(),
             "port": v_port.get().strip(),
@@ -305,8 +311,8 @@ def run_first_setup(app_dir=None):
 
     def do_save():
         vals = collect()
-        if not vals["web_login"] and not vals["cid"]:
-            messagebox.showwarning("信息不全", "请填写本人缴费页面的 cid。")
+        if not vals["web_login"] and not vals["bridge_mode"] and not vals["cid"]:
+            messagebox.showwarning("信息不全", "请填写本人缴费页面的 cid，或勾选网页登录 / 浏览器插件推送。")
             return
         if not vals["room"]:
             messagebox.showwarning("信息不全", "请填写宿舍房间号 roomId。")

@@ -7,6 +7,7 @@
 """
 
 import os
+import subprocess
 import threading
 import time
 import webbrowser
@@ -23,10 +24,11 @@ _REFRESH_SECONDS = 2
 
 
 class TrayController:
-    def __init__(self, get_status, request_run, request_stop, local_url, log_file, request_login=None):
+    def __init__(self, get_status, request_run, request_stop, local_url, log_file, request_login=None, get_bridge_token=None):
         self.get_status = get_status
         self.request_run = request_run
         self.request_login = request_login
+        self.get_bridge_token = get_bridge_token
         self.request_stop = request_stop
         self.local_url = local_url
         self.log_file = log_file
@@ -99,6 +101,7 @@ class TrayController:
             pystray.Menu.SEPARATOR,
             MenuItem("立即抓取", self._request_run),
             MenuItem("登录学校账号", self._request_login, enabled=self.request_login is not None),
+            MenuItem("复制插件联动密钥", self._copy_bridge_token, enabled=self.get_bridge_token is not None),
             MenuItem("打开网页报告", self._open_report),
             MenuItem(
                 lambda item: self._autostart_label(),
@@ -151,6 +154,15 @@ class TrayController:
             return
         self.request_login()
         self._notify("请在内嵌学校登录窗口完成学校认证。查询完成后窗口自动隐藏。")
+
+    def _copy_bridge_token(self, icon, item):
+        try:
+            token = self.get_bridge_token()
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(["clip"], input=token.encode("utf-8"), check=True, creationflags=flags)
+            self._notify("已复制插件联动密钥到剪贴板。")
+        except Exception as exc:
+            self._notify(f"复制联动密钥失败：{exc}")
 
     def _open_report(self, icon, item):
         try:
@@ -231,6 +243,6 @@ class TrayController:
             self._refresh_thread.join(timeout=2)
 
 
-def run(get_status, request_run, request_stop, local_url, log_file, request_login=None):
+def run(get_status, request_run, request_stop, local_url, log_file, request_login=None, get_bridge_token=None):
     """在当前线程运行托盘消息循环。"""
-    TrayController(get_status, request_run, request_stop, local_url, log_file, request_login).run()
+    TrayController(get_status, request_run, request_stop, local_url, log_file, request_login, get_bridge_token).run()
