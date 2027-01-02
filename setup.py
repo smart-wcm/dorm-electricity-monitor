@@ -42,7 +42,7 @@ def load_existing():
 
 
 # setup.py 管理的标准键（写入时按固定顺序排列在文件顶部）
-MANAGED_KEYS = ("XJTU_ROOM_ID", "XJTU_CID", "XJTU_RECIPIENT",
+MANAGED_KEYS = ("XJTU_ROOM_ID", "XJTU_CID", "XJTU_WEB_LOGIN", "XJTU_RECIPIENT",
                 "SMTP_HOST", "SMTP_PORT", "SMTP_TLS", "SMTP_USER", "SMTP_PASS", "SMTP_FROM")
 
 
@@ -66,8 +66,11 @@ def main():
                old.get("XJTU_ROOM_ID", ""))
 
     from getpass import getpass
-    cid = getpass("缴费页面 cid（隐藏输入，回车保留现有值）：").strip() or old.get("XJTU_CID", "")
-    if not cid:
+    web = ask("使用内嵌窗口 登录学校并自动获取 cid？1 开启，0 手动", old.get("XJTU_WEB_LOGIN", "0" if old.get("XJTU_CID") else "1"))
+    if web not in ("0", "1"):
+        sys.exit("请输入 1 或 0。")
+    cid = old.get("XJTU_CID", "") if web == "1" else getpass("缴费页面 cid（隐藏输入，回车保留现有值）：").strip() or old.get("XJTU_CID", "")
+    if web == "0" and not cid:
         sys.exit("请填写本人缴费页面的 cid。")
 
     recipient = ask("2) 收件邮箱（接收预警/周报/月报）", old.get("XJTU_RECIPIENT", ""))
@@ -127,6 +130,7 @@ def main():
     managed = {
         "XJTU_ROOM_ID": room,
         "XJTU_CID": cid,
+        "XJTU_WEB_LOGIN": web,
         "XJTU_RECIPIENT": recipient,
         "SMTP_HOST": host,
         "SMTP_PORT": str(port),
@@ -145,6 +149,7 @@ def main():
         "# 本地配置，已被 .gitignore 排除，严禁提交\n"
         f"XJTU_ROOM_ID={room}\n"
         f"XJTU_CID={cid}\n"
+        f"XJTU_WEB_LOGIN={web}\n"
         f"XJTU_RECIPIENT={recipient}\n"
         f"SMTP_HOST={host}\n"
         f"SMTP_PORT={port}\n"

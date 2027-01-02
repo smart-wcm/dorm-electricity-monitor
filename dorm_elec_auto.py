@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.8"
+# requires-python = ">=3.10"
 # dependencies = ["requests", "matplotlib", "numpy", "pystray"]
 # ///
 # -*- coding: utf-8 -*-
@@ -29,6 +29,7 @@
 """
 
 import requests
+import school_web
 import json
 import time
 import os
@@ -103,6 +104,7 @@ def _env_num(key, default, cast):
 
 
 ROOM_ID = _LOCAL_ENV.get("XJTU_ROOM_ID") or os.environ.get("XJTU_ROOM_ID") or ""
+WEB_LOGIN = (_LOCAL_ENV.get("XJTU_WEB_LOGIN") or os.getenv("XJTU_WEB_LOGIN")) == "1"
 CID = _LOCAL_ENV.get("XJTU_CID") or os.environ.get("XJTU_CID") or ""
 API_URL = "https://ssn.xjtu.edu.cn/cems/mobile/meterAccount/electricity"
 
@@ -272,6 +274,13 @@ class AuthExpired(Exception):
     pass
 
 
+class BalanceQueryRejected(AuthExpired):
+    """服务器返回 500002，无法仅凭此码判断具体原因。"""
+
+    def __init__(self):
+        super().__init__("500002：请核对本机 roomId 和 XJTU_CID")
+
+
 def _fmt_ts(ts):
     """时间戳 -> 本地可读时间字符串。"""
     if not ts:
@@ -341,7 +350,7 @@ def fetch_balance(retries=3, backoff=2.0):
                     if code != 0:
                         # 接口拒绝访问（未登录/无权限/参数错误等）判定为访问被拒
                         if str(code) == "500002":
-                            raise AuthExpired("500002，请核对本人 roomId 和 XJTU_CID，必要时更新 cid 并重启")
+                            raise BalanceQueryRejected()
                         if code in (401, 403, -1):
                             raise AuthExpired(f"接口拒绝访问(code={code})")
                         last_err = ValueError(f"接口返回异常: code={code}")
@@ -907,7 +916,7 @@ def push_email_img(subject, html, chart_bytes):
 # ===================== 10. 主流程 =====================
 def _config_complete():
     """判断 .env 中关键字段是否齐全（用于决定是否弹首次配置向导）。"""
-    return bool(ROOM_ID and CID and RECIPIENT and SMTP_HOST and SMTP_USER and SMTP_PASS)
+    return bool(ROOM_ID and (CID or WEB_LOGIN) and RECIPIENT and SMTP_HOST and SMTP_USER and SMTP_PASS)
 
 
 def _reload_config_from_env():
@@ -916,13 +925,14 @@ def _reload_config_from_env():
     模块级变量在 import 时已求值；向导运行后 .env 变了，必须手动重读，
     否则后续 validate_config / 邮件发送仍用旧（空）值。
     """
-    global ROOM_ID, CID, RECIPIENT, SMTP_HOST, SMTP_PORT
+    global ROOM_ID, CID, WEB_LOGIN, RECIPIENT, SMTP_HOST, SMTP_PORT
     global SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_TLS
     global THRESHOLD, PRICE_PER_KWH, REPORT_CYCLE_DAYS, MONTHLY_CYCLE_DAYS, RETENTION_DAYS
     global ANOMALY_MIN_SAMPLES, ANOMALY_MULTIPLE, ANOMALY_MIN_USAGE, ANOMALY_COOLDOWN_DAYS
     global RECHARGE_CAP_MULT, SERVE_PORT, SERVE_HOST, INTERVAL_HOURS, LOCAL_URL
     env = _load_dotenv()
     ROOM_ID = env.get("XJTU_ROOM_ID") or os.environ.get("XJTU_ROOM_ID") or ROOM_ID
+    WEB_LOGIN = (env.get("XJTU_WEB_LOGIN") or os.getenv("XJTU_WEB_LOGIN")) == "1"
     CID = env.get("XJTU_CID") or os.environ.get("XJTU_CID") or ""
     RECIPIENT = env.get("XJTU_RECIPIENT") or os.environ.get("XJTU_RECIPIENT") or RECIPIENT
     SMTP_HOST = env.get("SMTP_HOST") or os.environ.get("SMTP_HOST") or SMTP_HOST
@@ -962,12 +972,28 @@ def validate_config():
             raise ValueError
     except (ValueError, TypeError):
         raise SystemExit(f"❌ XJTU_ROOM_ID 必须是正整数，当前为：{ROOM_ID!r}")
-    if not CID:
+    if not CID and not WEB_LOGIN:
         raise SystemExit("请在配置向导或 .env 中填写 XJTU_CID。")
     if not (SMTP_HOST and SMTP_USER and SMTP_PASS):
         raise SystemExit(
             "❌ SMTP 配置不完整：请在 .env 填写 SMTP_HOST / SMTP_USER / SMTP_PASS "
             "（发件邮箱地址 + SMTP 授权码）。常用预设见 config_wizard 或 .env.example。")
+
+
+_login_requested = threading.Event()
+
+
+def query_balance():
+    """Use the signed-in page when enabled, never send a stale cid after a new login."""
+    global WEB_LOGIN
+    interactive = _login_requested.is_set()
+    if interactive:
+        _login_requested.clear()
+    if interactive or WEB_LOGIN:
+        balance = school_web.session.query(ROOM_ID, interactive=interactive)
+        WEB_LOGIN = True
+        return balance
+    return fetch_balance()
 
 
 def _run_once():
@@ -979,7 +1005,32 @@ def _run_once():
 
     # ===== 抓取余额（含重试退避；瞬时失败仅记日志，持续失败才邮件）=====
     try:
-        bal = fetch_balance()
+        bal = query_balance()
+    except (school_web.LoginRequired, school_web.WebQueryError) as e:
+        _update_status(state="error", last_error=str(e), history_count=len(h["history"]))
+        log.warning("学校网页登录查询失败：%s", e)
+        push_email_text("电费查询需要检查网页登录状态",
+                        f"{e}。请在运行监控的电脑上右键托盘，选择「登录学校账号」。"
+                        "请在学校官方页面完成认证，无需发送密码或验证码。本次未记录余额。")
+        return False
+    except BalanceQueryRejected as e:
+        last_ok = h.get("last_success")
+        previous = _fmt_ts(last_ok) if last_ok else "本机暂无成功记录"
+        _update_status(state="error", last_error=str(e), last_success=last_ok or 0,
+                       history_count=len(h.get("history", [])))
+        log.error("%s。上次成功：%s。请检查程序同目录的 .env，更新后重启。", e, previous)
+        push_email_text(
+            "电费查询失败（500002）｜请检查运行监控的电脑上的配置",
+            f"学校接口已响应，但没有返回余额。本次未写入新记录。\n上次成功：{previous}。\n\n"
+            "仅凭 500002 无法确定原因。即使之前查询成功，原 cid 也可能已失效。\n\n"
+            "1. 在移动交大打开「创新港宿舍用电缴费」，选中自己的房间，确认能看到余额。"
+            "如果 App 也查不到，请稍后重试。\n"
+            "2. 如果 App 正常，右键监控托盘，选择「登录学校账号」启用网页登录查询。\n"
+            "3. 如继续手动配置，请在实际运行监控的电脑上打开程序同目录的 .env。"
+            "用本人最新一次成功查询的 roomId 和 cid 核对 XJTU_ROOM_ID 和 XJTU_CID。"
+            "修改其他电脑上的配置不会同步到这里。\n"
+            "4. 保存后从托盘退出程序，再重新启动。请勿分享 .env、cid 或完整请求链接。")
+        return False
     except AuthExpired as e:
         push_email_text(
             "⚠️ 电费接口拒绝访问（本次跳过）",
@@ -1077,6 +1128,13 @@ def _run_once():
 
 
 def _service_loop(stop_event, wake_event):
+    try:
+        _service_loop_inner(stop_event, wake_event)
+    finally:
+        school_web.session.close()
+
+
+def _service_loop_inner(stop_event, wake_event):
     """后台服务循环；wake_event.set() 可让下一轮立即开始。"""
     while not stop_event.is_set():
         try:
@@ -1104,7 +1162,11 @@ def main():
                         help="单次运行一次即退出（调试用）；默认无参数为常驻服务模式")
     parser.add_argument("--no-tray", action="store_true",
                         help="不启动系统托盘，仅运行后台服务（兼容旧用法）")
+    parser.add_argument("--school-login", action="store_true", help="本次运行使用学校网页登录查询")
     args = parser.parse_args()
+    global WEB_LOGIN
+    if args.school_login:
+        WEB_LOGIN = True
 
     # ===== 首次配置向导：.env 不存在或关键字段缺失时弹图形窗口引导填写 =====
     # 调试参数（dry-run/test-email）跳过向导，便于排障；无图形环境也跳过（回退到校验报错）。
@@ -1121,6 +1183,7 @@ def main():
             raise SystemExit("未完成首次配置，已退出。请重新运行并完成配置向导。")
         # 向导写完 .env 后，需重新加载本模块级配置变量才能读到新值
         _reload_config_from_env()
+        WEB_LOGIN = WEB_LOGIN or args.school_login
 
     # ===== 进程互斥：避免计划任务重叠并发读写 / 重复发信 =====
     # 调试模式（dry-run / 测试邮件）为手动单次操作，不加锁直接放行
@@ -1163,8 +1226,14 @@ def main():
         return
 
     # ===== 单次/服务模式分发 =====
+    if WEB_LOGIN:
+        _login_requested.set()
     if args.once:
-        _run_once()
+        try:
+            if not _run_once():
+                raise SystemExit(1)
+        finally:
+            school_web.session.close()
         return
 
     start_server_thread()
@@ -1189,10 +1258,16 @@ def main():
         daemon=True,
     )
     worker.start()
+
+    def request_login():
+        _login_requested.set()
+        wake_event.set()
+
     try:
         tray_ui.run(
             get_status=get_status,
             request_run=wake_event.set,
+            request_login=request_login,
             request_stop=stop_event.set,
             local_url=LOCAL_URL,
             log_file=LOG_FILE,
